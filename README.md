@@ -81,7 +81,54 @@ If you address a draft to multiple people in the "To" field (e.g., `alice@exampl
 
 ## Database
 
-The tracking events are logged into a local `tracking.db` SQLite file created inside the container and mounted via Docker Compose.
+The tracking events are logged into a local `tracking.db` SQLite file (configurable via `DB_PATH`, defaulting to `tracking.db`).
 
-**Backing up your database:**
-If you want to back up your database to Google Drive, OneDrive, or another cloud service on your Raspberry Pi, you can change the volume mount location in `docker-compose.yml`. Simply change `./tracking.db` to the absolute path of your sync folder (e.g., `/home/pi/GoogleDrive/tracking.db`).
+### Headless Windows + WSL2 Docker Deployment & Google Drive Backups
+To run 24/7 inside Ubuntu WSL2 with native Docker Engine (using a Linux ext4 directory mount so SQLite WAL/SHM sidecars persist cleanly):
+
+```bash
+mkdir -p ~/probable-couscous/data ~/probable-couscous/exports
+docker build -t probable-couscous /mnt/c/path/to/probable-couscous
+
+docker run -d \
+  --restart unless-stopped \
+  --name probable-couscous \
+  -p 8081:8080 \
+  -e DB_PATH=/app/data/tracking.db \
+  -e BACKUP_PATH=/app/exports/tracking_backup.db \
+  -v "$HOME/probable-couscous/data:/app/data" \
+  -v "$HOME/probable-couscous/exports:/app/exports" \
+  probable-couscous
+```
+
+**Daily Google Drive backup (`rclone` + `systemd` timer):**
+`POST http://127.0.0.1:8081/api/backup-db` uses SQLite's online backup API to write an atomic, self-contained snapshot to `exports/tracking_backup.db` (safe while WAL mode is active).
+
+```bash
+sudo tee /etc/systemd/system/probable-couscous-backup.service > /dev/null <<'EOF'
+[Unit]
+Description=Backup Probable Couscous SQLite snapshot to Google Drive
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=<your-wsl-user>
+ExecStartPre=-/usr/bin/curl -sf -X POST http://127.0.0.1:8081/api/backup-db
+ExecStart=/usr/bin/rclone copy /home/<your-wsl-user>/probable-couscous/exports/tracking_backup.db gdrive:/EmailTracker/ --log-level INFO
+EOF
+
+sudo tee /etc/systemd/system/probable-couscous-backup.timer > /dev/null <<'EOF'
+[Unit]
+Description=Daily Probable Couscous Google Drive Backup
+
+[Timer]
+OnCalendar=*-*-* 03:05:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now probable-couscous-backup.timer
+```
