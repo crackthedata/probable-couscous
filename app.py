@@ -1,5 +1,7 @@
+import os
 import sqlite3
 import datetime
+from typing import Optional
 from fastapi import FastAPI, Request, BackgroundTasks
 from fastapi.responses import Response, RedirectResponse, HTMLResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -9,15 +11,65 @@ app = FastAPI(title="Email Tracker")
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
-DB_FILE = "tracking.db"
+DB_FILE = os.getenv("DB_PATH", "tracking.db")
+BACKUP_FILE = os.getenv("BACKUP_PATH", os.path.join("exports", "tracking_backup.db"))
 
 # 1x1 transparent PNG pixel
 TRANSPARENT_PIXEL = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
 )
 
+def get_connection() -> sqlite3.Connection:
+    parent = os.path.dirname(os.path.abspath(DB_FILE))
+    if parent and not os.path.exists(parent):
+        os.makedirs(parent, exist_ok=True)
+    journal_mode = os.getenv("DB_JOURNAL_MODE", "WAL").strip().upper()
+    conn = sqlite3.connect(DB_FILE, timeout=30)
+    try:
+        conn.execute(f"PRAGMA journal_mode={journal_mode}")
+    except sqlite3.OperationalError:
+        conn.execute("PRAGMA journal_mode=DELETE")
+    return conn
+
+def backup_db_snapshot(dest_path: Optional[str] = None) -> str:
+    """
+    Creates a consistent, single-file atomic backup of the live WAL SQLite database
+    into `exports/tracking_backup.db` so host tools like `rclone` can safely upload it
+    without missing uncheckpointed WAL writes.
+    """
+    target = dest_path or os.getenv("BACKUP_PATH", BACKUP_FILE)
+    parent = os.path.dirname(os.path.abspath(target))
+    if parent and not os.path.exists(parent):
+        os.makedirs(parent, exist_ok=True)
+
+    tmp_target = f"{target}.tmp"
+    if os.path.exists(tmp_target):
+        os.remove(tmp_target)
+
+    src_conn = get_connection()
+    dst_conn = sqlite3.connect(tmp_target)
+    try:
+        src_conn.backup(dst_conn)
+        dst_conn.execute("PRAGMA journal_mode=DELETE")
+        dst_conn.commit()
+    finally:
+        dst_conn.close()
+        src_conn.close()
+
+    os.replace(tmp_target, target)
+    return target
+
+def get_client_ip(request: Request) -> str:
+    cf_ip = request.headers.get("cf-connecting-ip")
+    if cf_ip:
+        return cf_ip.strip()
+    forwarded_for = request.headers.get("x-forwarded-for")
+    if forwarded_for:
+        return forwarded_for.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
 def init_db():
-    conn = sqlite3.connect(DB_FILE)
+    conn = get_connection()
     c = conn.cursor()
     c.execute('''
         CREATE TABLE IF NOT EXISTS opens (
@@ -64,7 +116,7 @@ def on_startup():
     init_db()
 
 def log_open(email_id: str, ip_address: str, user_agent: str, subject: str = "Unknown", recipient: str = "Unknown", account: str = "Unknown"):
-    conn = sqlite3.connect(DB_FILE)
+    conn = get_connection()
     c = conn.cursor()
     c.execute('''
         INSERT INTO opens (email_id, ip_address, user_agent, subject, recipient, account)
@@ -74,7 +126,7 @@ def log_open(email_id: str, ip_address: str, user_agent: str, subject: str = "Un
     conn.close()
 
 def log_click(email_id: str, url: str, ip_address: str, user_agent: str, subject: str = "Unknown", recipient: str = "Unknown", account: str = "Unknown"):
-    conn = sqlite3.connect(DB_FILE)
+    conn = get_connection()
     c = conn.cursor()
     c.execute('''
         INSERT INTO clicks (email_id, url, ip_address, user_agent, subject, recipient, account)
@@ -95,14 +147,9 @@ async def track_open(email_id: str, request: Request, background_tasks: Backgrou
     if request.cookies.get("ignore_tracking") == "true":
         return Response(content=TRANSPARENT_PIXEL, media_type="image/png", headers=headers)
         
-    ip_address = request.client.host if request.client else "unknown"
+    ip_address = get_client_ip(request)
     user_agent = request.headers.get("user-agent", "unknown")
     background_tasks.add_task(log_open, email_id, ip_address, user_agent, subject, recipient, account)
-    headers = {
-        "Cache-Control": "no-cache, no-store, must-revalidate",
-        "Pragma": "no-cache",
-        "Expires": "0"
-    }
     return Response(content=TRANSPARENT_PIXEL, media_type="image/png", headers=headers)
 
 @app.get("/click")
@@ -111,14 +158,14 @@ async def track_click(id: str, url: str, request: Request, background_tasks: Bac
     if request.cookies.get("ignore_tracking") == "true":
         return RedirectResponse(url=url)
         
-    ip_address = request.client.host if request.client else "unknown"
+    ip_address = get_client_ip(request)
     user_agent = request.headers.get("user-agent", "unknown")
     background_tasks.add_task(log_click, id, url, ip_address, user_agent, subject, recipient, account)
     return RedirectResponse(url=url)
 
 @app.get("/api/stats")
 async def api_stats():
-    conn = sqlite3.connect(DB_FILE)
+    conn = get_connection()
     c = conn.cursor()
     
     # Fetch all opens
@@ -181,7 +228,7 @@ async def api_stats():
 
 @app.delete("/api/track/opens/{email_id}")
 async def delete_opens(email_id: str):
-    conn = sqlite3.connect(DB_FILE)
+    conn = get_connection()
     c = conn.cursor()
     c.execute("DELETE FROM opens WHERE email_id = ?", (email_id,))
     conn.commit()
@@ -192,7 +239,7 @@ async def delete_opens(email_id: str):
 async def delete_clicks(email_id: str, request: Request):
     data = await request.json()
     url = data.get("url")
-    conn = sqlite3.connect(DB_FILE)
+    conn = get_connection()
     c = conn.cursor()
     c.execute("DELETE FROM clicks WHERE email_id = ? AND url = ?", (email_id, url))
     conn.commit()
@@ -201,7 +248,7 @@ async def delete_clicks(email_id: str, request: Request):
 
 @app.delete("/api/track/open/{id}")
 async def delete_single_open(id: int):
-    conn = sqlite3.connect(DB_FILE)
+    conn = get_connection()
     c = conn.cursor()
     c.execute("DELETE FROM opens WHERE id = ?", (id,))
     conn.commit()
@@ -210,12 +257,17 @@ async def delete_single_open(id: int):
 
 @app.delete("/api/track/click/{id}")
 async def delete_single_click(id: int):
-    conn = sqlite3.connect(DB_FILE)
+    conn = get_connection()
     c = conn.cursor()
     c.execute("DELETE FROM clicks WHERE id = ?", (id,))
     conn.commit()
     conn.close()
     return {"status": "success"}
+
+@app.post("/api/backup-db")
+def api_backup_db():
+    path = backup_db_snapshot()
+    return {"status": "ok", "backup_path": path}
 
 @app.get("/dashboard")
 async def dashboard():

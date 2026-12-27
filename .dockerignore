@@ -1,0 +1,11 @@
+.git
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+data/
+exports/
+venv/
+.venv/
+.env
